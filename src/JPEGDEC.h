@@ -43,6 +43,9 @@
 #define HAS_NEON
 #define ALLOWS_UNALIGNED
 #endif // __aarch64
+#undef HAS_NEON
+#undef HAS_SSE
+
 //
 // JPEG Decoder
 // Written by Larry Bank
@@ -237,6 +240,10 @@ typedef struct jpeg_image_tag
     uint8_t ucHuffDC[DC_TABLE_SIZE * 2]; // up to 2 'short' tables
     uint16_t usHuffAC[HUFF11SIZE * 2];
 } JPEGIMAGE;
+
+// Internal function prototypes
+typedef void (JPEG_PUT_MCU)(JPEGIMAGE *pFile, int iXOff, int iPitch);
+
 
 #ifdef __cplusplus
 #if defined(__has_include) && __has_include(<FS.h>)

@@ -1,6 +1,7 @@
 //
 // Perf Test
 //
+//#include <Adafruit_TinyUSB.h>
 #include <JPEGDEC.h>
 #include "../test_images/tulips.h" // 640x480 56k byte test image
 JPEGDEC jpeg;
@@ -13,13 +14,13 @@ int JPEGDraw(JPEGDRAW *pDraw)
 
 void setup() {
   Serial.begin(115200);
-  delay(100); // allow time for Serial to start
+  delay(3000); // allow time for Serial to start
 } /* setup() */
 
 void loop() {
 long lTime;
 
-  Serial.printf("CPU Freq: %d MHz\n", getCpuFrequencyMhz());
+ // Serial.printf("CPU Freq: %d MHz\n", getCpuFrequencyMhz());
 
   if (jpeg.openFLASH((uint8_t *)tulips, sizeof(tulips), JPEGDraw)) {
     lTime = micros();

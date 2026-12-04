@@ -24,11 +24,11 @@
 
 #ifdef TEENSYDUINO
 #include "my_cm4_simd.h"
-//#define HAS_SIMD
+//#define CM4_SIMD
 #endif
 
 #if !defined(NO_SIMD) && (defined(ARM_MATH_CM4) || defined(ARM_MATH_CM7))
-//#define HAS_SIMD
+//#define CM4_SIMD
 #endif
 
 #if defined (ARDUINO_ESP32S31_DEV) || defined (ARDUINO_ESP32P4_DEV)
@@ -48,7 +48,6 @@ int16_t i16_Consts[8] = {0x80, 113, 90, 22, 46, 1,32,2048};
 extern "C" {
 void s3_ycbcr_convert_444(uint8_t *pY, uint8_t *pCB, uint8_t *pCR, uint16_t *pOut, int16_t *pConsts, uint8_t ucPixelType);
 void s3_ycbcr_convert_420(uint8_t *pY, uint8_t *pCB, uint8_t *pCR, uint16_t *pOut, int16_t *pConsts, uint8_t ucPixelType);
-void s3_dequant(int16_t *pMCU, int16_t *pQuant);
 }
 int16_t i16_Consts[8] = {0x80, 113, 90, 22, 46, 1,32,2048};
 #endif // S3 SIMD
@@ -63,11 +62,11 @@ int16_t i16_Consts[8] = {0x80, 113, 90, 22, 46, 1,32,2048};
 //#include <immintrin.h> // AVX2
 #endif
 
-#if !defined(HAS_SIMD) && !defined(NO_SIMD) && (defined(__arm64__) || defined(__aarch64__))
+#if !defined(NO_SIMD) && (defined(__ARM_NEON) || defined(__arm64__) || defined(__aarch64__))
 #include <arm_neon.h>
 #define HAS_NEON
 #endif
-
+#undef HAS_NEON
 // forward references
 static int JPEGInit(JPEGIMAGE *pJPEG);
 static int JPEGParseInfo(JPEGIMAGE *pPage, int bExtractThumb);
@@ -81,6 +80,7 @@ static int32_t seekFile(JPEGFILE *pFile, int32_t iPosition);
 static void closeFile(void *handle);
 #endif
 static void JPEGDither(JPEGIMAGE *pJPEG, int iWidth, int iHeight);
+static void JPEGPixel2x2LE(uint16_t *pDest, int iPitch, int iY1, int iY2, int iY3, int iY4, int iCb, int iCr);
 /* JPEG tables */
 const int iBitMasks[33] = {0,1,3,7,0xf,0x1f,0x3f,0x7f,0xff,0x1ff,0x3ff,0x7ff,0x0fff,0x1fff,0x3fff,0x7fff,0xffff,0x1ffff,0x3ffff,0x7ffff,0xfffff,0x1fffff,0x3fffff,0x7fffff,0xffffff,0x1ffffff,0x3ffffff,0x7ffffff,0xfffffff,0x1fffffff,0x3fffffff,0x7fffffff,1};
 // zigzag ordering of DCT coefficients
@@ -2109,7 +2109,7 @@ mcu_done:
 // For 1/4 and 1/8 scaled images, we don't store most of the AC values since we
 // won't use them. For skipped MCUs (outside crop area), we don't decode any AC values
 //
-static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor)
+static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor, int iQuantTable)
 {
     my_ulong ulCode, ulTemp;
     uint8_t *pZig;
@@ -2120,6 +2120,7 @@ static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor)
     uint32_t ulBitOff;
     my_ulong ulBits; // local copies to allow compiler to use register vars
     uint8_t *pBuf, *pEnd, *pEnd2;
+    signed short *pQuant = &pJPEG->sQuantTable[iQuantTable * DCTSIZE];
     signed short *pMCU = &pJPEG->sMCUs[iMCU];
     uint16_t u16MCUFlags;
     
@@ -2183,7 +2184,7 @@ static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor)
         }
     }
     if (iMCU >= 0) { // non-skipped block
-        pMCU[0] = (short)*iDCPredictor; // store in MCU[0]
+        pMCU[0] = pQuant[0] * (short)*iDCPredictor; // store in MCU[0]
     }
     if (pJPEG->ucACTable > 1) // unsupported
         return -1;
@@ -2228,7 +2229,7 @@ static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor)
                 ulCode -= ulTemp >> (REGISTER_WIDTH - usHuff);
                 u16MCUFlags |= 1<<(*pZig & 7); // keep track of occupied columns
                 u16MCUFlags |= *pZig << 8; // for testing occupied rows
-                pMCU[*pZig] = (signed short)ulCode; // store AC coefficient (already reordered)
+                pMCU[*pZig] = pQuant[*pZig] * (signed short)ulCode; // store AC coefficient (already reordered)
             }
             ulBitOff += usHuff; // add (SSSS) extra length
             pZig++;
@@ -2274,7 +2275,7 @@ static int JPEGDecodeMCU(JPEGIMAGE *pJPEG, int iMCU, int *iDCPredictor)
                 ulCode -= ulTemp >> (REGISTER_WIDTH - usHuff);
                 u16MCUFlags |= 1<<(*pZig & 7); // keep track of occupied columns
                 u16MCUFlags |= *pZig << 8; // for testing occupied rows
-                pMCU[*pZig] = (signed short)ulCode; // store AC coefficient (already reordered)
+                pMCU[*pZig] = pQuant[*pZig] * (signed short)ulCode; // store AC coefficient (already reordered)
             }
             ulBitOff += usHuff; // add (SSSS) extra length
             pZig++;
@@ -2297,13 +2298,12 @@ mcu_done:
 //
 // Inverse DCT
 //
-static void JPEGIDCT(JPEGIMAGE *pJPEG, int iMCUOffset, int iQuantTable)
+static void JPEGIDCT(JPEGIMAGE *pJPEG, int iMCUOffset)
 {
     int iRow;
     signed int tmp6,tmp7,tmp10,tmp11,tmp12,tmp13;
     signed int z5,z10,z11,z12,z13;
     signed int tmp0,tmp1,tmp2,tmp3,tmp4,tmp5;
-    signed short *pQuant;
     unsigned char *pOutput;
     uint16_t u16MCUFlags;
     int16_t *pMCUSrc = &pJPEG->sMCUs[iMCUOffset];
@@ -2323,17 +2323,16 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
     // my shortcut method appears to violate patent 20020080052
     // but the patent is invalidated by prior art:
     // http://netilium.org/~mad/dtj/DTJ/DTJK04/
-    pQuant = &pJPEG->sQuantTable[iQuantTable * DCTSIZE];
     if (pJPEG->iOptions & JPEG_SCALE_QUARTER) // special case
     {
         /* Column 0 */
-        tmp4 = pMCUSrc[0] * pQuant[0];
-        tmp5 = pMCUSrc[8] * pQuant[8];
+        tmp4 = pMCUSrc[0];
+        tmp5 = pMCUSrc[8];
         tmp0 = tmp4 + tmp5;
         tmp2 = tmp4 - tmp5;
         /* Column 1 */
-        tmp4 = pMCUSrc[1] * pQuant[1];
-        tmp5 = pMCUSrc[9] * pQuant[9];
+        tmp4 = pMCUSrc[1];
+        tmp5 = pMCUSrc[9];
         tmp1 = tmp4 + tmp5;
         tmp3 = tmp4 - tmp5;
         /* Pass 2: process 2 rows, store into output array. */
@@ -2354,10 +2353,6 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
        // even part
        mmxTemp10 = _mm_loadu_si128((__m128i *)&pMCUSrc[0]); // row 0
        mmxTemp1 = _mm_loadu_si128((__m128i *)&pMCUSrc[16]); // row 2
-       mmxTemp = _mm_loadu_si128((__m128i *)&pQuant[0]);
-       mmxTemp2 = _mm_loadu_si128((__m128i *)&pQuant[16]);
-       mmxTemp10 = _mm_mullo_epi16(mmxTemp10, mmxTemp); // dequant row 0
-       mmxTemp1 = _mm_mullo_epi16(mmxTemp1, mmxTemp2); // dequant row 2
        mmxTemp = _mm_loadu_si128((__m128i *)&s0414[0]); // 0.414
        mmxTemp12 = _mm_mulhi_epi16(_mm_slli_epi16(mmxTemp1, 2), mmxTemp); // tmp12 = ((tmp1*106)>>8)
        mmxTemp0 = _mm_add_epi16(mmxTemp10, mmxTemp1); // 0+2
@@ -2367,10 +2362,6 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
        // odd part
        mmxTemp4 = _mm_loadu_si128((__m128i *)&pMCUSrc[8]); // row 1
        mmxTemp5 = _mm_loadu_si128((__m128i *)&pMCUSrc[24]); // row 3
-       mmxTemp = _mm_loadu_si128((__m128i *)&pQuant[8]);
-       mmxTemp11 = _mm_loadu_si128((__m128i *)&pQuant[24]);
-       mmxTemp4 = _mm_mullo_epi16(mmxTemp4, mmxTemp); // dequant row 1
-       mmxTemp5 = _mm_mullo_epi16(mmxTemp5, mmxTemp11); // dequant row 3
        mmxTemp7 = _mm_add_epi16(mmxTemp4, mmxTemp5); // tmp7 = tmp4 + tmp5
        mmxTemp = _mm_loadu_si128((__m128i *)&s1414[0]); // load 1.414213562 constant
        mmxTemp11 = _mm_mulhi_epi16(_mm_slli_epi16(_mm_sub_epi16(mmxTemp4, mmxTemp5), 2), mmxTemp); // tmp11 = (((tmp4-tmp5)*362)>>8)
@@ -2392,18 +2383,10 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
        // even part
        mmxTemp0 = _mm_loadu_si128((__m128i *)&pMCUSrc[0]); // get row 0
        mmxTemp2 = _mm_loadu_si128((__m128i *)&pMCUSrc[32]); // get row 4
-       mmxTemp10 = _mm_loadu_si128((__m128i *)&pQuant[0]);
-       mmxTemp11 = _mm_loadu_si128((__m128i *)&pQuant[32]);
-       mmxTemp0 = _mm_mullo_epi16(mmxTemp0, mmxTemp10); // dequant row 0
-       mmxTemp2 = _mm_mullo_epi16(mmxTemp2, mmxTemp11); // dequant row 4
        mmxTemp10 = _mm_add_epi16(mmxTemp0, mmxTemp2); // 0+4
        mmxTemp11 = _mm_sub_epi16(mmxTemp0, mmxTemp2); // 0-4
        mmxTemp1 = _mm_loadu_si128((__m128i *)&pMCUSrc[16]); // get row 2
        mmxTemp3 = _mm_loadu_si128((__m128i *)&pMCUSrc[48]); // get row 6
-       mmxTemp = _mm_loadu_si128((__m128i *)&pQuant[16]);
-       mmxTemp12 = _mm_loadu_si128((__m128i *)&pQuant[48]);
-       mmxTemp1 = _mm_mullo_epi16(mmxTemp1, mmxTemp); // dequant row 2
-       mmxTemp3 = _mm_mullo_epi16(mmxTemp3, mmxTemp12); // dequant row 6
        mmxTemp13 = _mm_add_epi16(mmxTemp1, mmxTemp3); // 1+3
        mmxTemp = _mm_loadu_si128((__m128i *)&s1414[0]); // load 1.414213562 constant
        mmxTemp12 = _mm_sub_epi16(_mm_mulhi_epi16(_mm_slli_epi16(_mm_sub_epi16(mmxTemp1,mmxTemp3),2), mmxTemp), mmxTemp13); // tmp12 = (((tmp1 - tmp3) * 1.414) - tmp13;
@@ -2414,18 +2397,10 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
        // odd part
        mmxTemp5 = _mm_loadu_si128((__m128i *)&pMCUSrc[24]); // get row 3
        mmxTemp6 = _mm_loadu_si128((__m128i *)&pMCUSrc[40]); // get row 5
-       mmxTemp10 = _mm_loadu_si128((__m128i *)&pQuant[24]);
-       mmxTemp11 = _mm_loadu_si128((__m128i *)&pQuant[40]);
-       mmxTemp5 = _mm_mullo_epi16(mmxTemp5, mmxTemp10); // dequant row 3
-       mmxTemp6 = _mm_mullo_epi16(mmxTemp6, mmxTemp11); // dequant row 5
        mmxZ13 = _mm_add_epi16(mmxTemp6, mmxTemp5); // z13 = tmp6 + tmp5;
        mmxZ10 = _mm_sub_epi16(mmxTemp6, mmxTemp5); // z10 = tmp6 - tmp5;
        mmxTemp4 = _mm_loadu_si128((__m128i *)&pMCUSrc[8]); // get row 1
        mmxTemp7 = _mm_loadu_si128((__m128i *)&pMCUSrc[56]); // get row 7
-       mmxTemp10 = _mm_loadu_si128((__m128i *)&pQuant[8]);
-       mmxTemp11 = _mm_loadu_si128((__m128i *)&pQuant[56]);
-       mmxTemp4 = _mm_mullo_epi16(mmxTemp4, mmxTemp10); // dequant row 1
-       mmxTemp7 = _mm_mullo_epi16(mmxTemp7, mmxTemp11); // dequant row 7
        mmxZ11 = _mm_add_epi16(mmxTemp4, mmxTemp7); // z11 = tmp4 + tmp7;
        mmxZ12 = _mm_sub_epi16(mmxTemp4, mmxTemp7); // z12 = tmp4 - tmp7;
        mmxTemp7 = _mm_add_epi16(mmxZ11, mmxZ13); // tmp7 = z11 + z13;
@@ -2466,10 +2441,6 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
            // even part
            mmxTemp10 = vld1q_s16(&pMCUSrc[0]); // row 0
            mmxTemp1 = vld1q_s16(&pMCUSrc[16]); // row 2
-           mmxTemp = vld1q_s16(&pQuant[0]);
-           mmxTemp2 = vld1q_s16(&pQuant[16]);
-           mmxTemp10 = vmulq_s16(mmxTemp10, mmxTemp); // dequant row 0
-           mmxTemp1 = vmulq_s16(mmxTemp1, mmxTemp2); // dequant row 2
            mmxTemp = vld1q_s16(&s0414[0]); // 0.414
            mmxTemp12 = vqdmulhq_s16(vshlq_n_s16(mmxTemp1, 2), mmxTemp); // tmp12 = ((tmp1*106)>>8)
            mmxTemp0 = vaddq_s16(mmxTemp10, mmxTemp1); // 0+2
@@ -2479,10 +2450,6 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
            // odd part
            mmxTemp4 = vld1q_s16(&pMCUSrc[8]); // row 1
            mmxTemp5 = vld1q_s16(&pMCUSrc[24]); // row 3
-           mmxTemp = vld1q_s16(&pQuant[8]);
-           mmxTemp11 = vld1q_s16(&pQuant[24]);
-           mmxTemp4 = vmulq_s16(mmxTemp4, mmxTemp); // dequant row 1
-           mmxTemp5 = vmulq_s16(mmxTemp5, mmxTemp11); // dequant row 3
            mmxTemp7 = vaddq_s16(mmxTemp4, mmxTemp5); // tmp7 = tmp4 + tmp5
            mmxTemp = vld1q_s16(&s1414[0]); // load 1.414213562 constant
            mmxTemp11 = vqdmulhq_s16(vshlq_n_s16(vsubq_s16(mmxTemp4, mmxTemp5), 2), mmxTemp); // tmp11 = (((tmp4-tmp5)*362)>>8)
@@ -2504,18 +2471,10 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
            // even part
            mmxTemp0 = vld1q_s16(&pMCUSrc[0]); // get row 0
            mmxTemp2 = vld1q_s16(&pMCUSrc[32]); // get row 4
-           mmxTemp10 = vld1q_s16(&pQuant[0]);
-           mmxTemp11 = vld1q_s16(&pQuant[32]);
-           mmxTemp0 = vmulq_s16(mmxTemp0, mmxTemp10); // dequant row 0
-           mmxTemp2 = vmulq_s16(mmxTemp2, mmxTemp11); // dequant row 4
            mmxTemp10 = vaddq_s16(mmxTemp0, mmxTemp2); // 0+4
            mmxTemp11 = vsubq_s16(mmxTemp0, mmxTemp2); // 0-4
            mmxTemp1 = vld1q_s16(&pMCUSrc[16]); // get row 2
            mmxTemp3 = vld1q_s16(&pMCUSrc[48]); // get row 6
-           mmxTemp = vld1q_s16(&pQuant[16]);
-           mmxTemp12 = vld1q_s16(&pQuant[48]);
-           mmxTemp1 = vmulq_s16(mmxTemp1, mmxTemp); // dequant row 2
-           mmxTemp3 = vmulq_s16(mmxTemp3, mmxTemp12); // dequant row 6
            mmxTemp13 = vaddq_s16(mmxTemp1, mmxTemp3); // 1+3
            mmxTemp = vld1q_s16(&s1414[0]); // load 1.414213562 constant
            mmxTemp12 = vsubq_s16(vqdmulhq_s16(vshlq_n_s16(vsubq_s16(mmxTemp1,mmxTemp3),2), mmxTemp), mmxTemp13); // tmp12 = (((tmp1 - tmp3) * 1.414) - tmp13;
@@ -2526,18 +2485,10 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
            // odd part
            mmxTemp5 = vld1q_s16(&pMCUSrc[24]); // get row 3
            mmxTemp6 = vld1q_s16(&pMCUSrc[40]); // get row 5
-           mmxTemp10 = vld1q_s16(&pQuant[24]);
-           mmxTemp11 = vld1q_s16(&pQuant[40]);
-           mmxTemp5 = vmulq_s16(mmxTemp5, mmxTemp10); // dequant row 3
-           mmxTemp6 = vmulq_s16(mmxTemp6, mmxTemp11); // dequant row 5
            mmxZ13 = vaddq_s16(mmxTemp6, mmxTemp5); // z13 = tmp6 + tmp5;
            mmxZ10 = vsubq_s16(mmxTemp6, mmxTemp5); // z10 = tmp6 - tmp5;
            mmxTemp4 = vld1q_s16(&pMCUSrc[8]); // get row 1
            mmxTemp7 = vld1q_s16(&pMCUSrc[56]); // get row 7
-           mmxTemp10 = vld1q_s16(&pQuant[8]);
-           mmxTemp11 = vld1q_s16(&pQuant[56]);
-           mmxTemp4 = vmulq_s16(mmxTemp4, mmxTemp10); // dequant row 1
-           mmxTemp7 = vmulq_s16(mmxTemp7, mmxTemp11); // dequant row 7
            mmxZ11 = vaddq_s16(mmxTemp4, mmxTemp7); // z11 = tmp4 + tmp7;
            mmxZ12 = vsubq_s16(mmxTemp4, mmxTemp7); // z12 = tmp4 - tmp7;
            mmxTemp7 = vaddq_s16(mmxZ11, mmxZ13); // tmp7 = z11 + z13;
@@ -2583,19 +2534,18 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
             if ((u16MCUFlags & 0x2000) == 0) // simpler calculations if only half populated
             {
                 // even part
-                tmp10 = pMCUSrc[iCol] * pQuant[iCol];
-                tmp1 = pMCUSrc[iCol+16] * pQuant[iCol+16]; // get 2nd row
+                tmp10 = pMCUSrc[iCol];
+                tmp1 = pMCUSrc[iCol+16]; // get 2nd row
                 tmp12 = ((tmp1*106)>>8); // used to be 362 - 1 (256)
                 tmp0 = tmp10 + tmp1;
                 tmp3 = tmp10 - tmp1;
                 tmp1 = tmp10 + tmp12;
                 tmp2 = tmp10 - tmp12;
                 // odd part
-                tmp4 = pMCUSrc[iCol+8] * pQuant[iCol+8]; // get 1st row
+                tmp4 = pMCUSrc[iCol+8]; // get 1st row
                 tmp5 = pMCUSrc[iCol+24];
                 if (tmp5) // this value is usually 0
                 {
-                    tmp5 *= pQuant[iCol+24]; // get 3rd row
                     tmp7 = tmp4 + tmp5;
                     tmp11 = (((tmp4 - tmp5) * 362) >> 8);  // 362>>8 = 1.414213562
                     z5 = (((tmp4-tmp5) * 473) >> 8);  // 473>>8 = 1.8477
@@ -2624,23 +2574,14 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
             else // need to do full column calculation
             {
                 // even part
-                tmp0 = pMCUSrc[iCol] * pQuant[iCol];
+                tmp0 = pMCUSrc[iCol];
                 tmp2 = pMCUSrc[iCol+32]; // get 4th row
-                if (tmp2) // 4th row is most likely 0
-                {
-                    tmp2 = tmp2 * pQuant[iCol+32];
-                    tmp10 = tmp0 + tmp2;
-                    tmp11 = tmp0 - tmp2;
-                }
-                else
-                {
-                    tmp10 = tmp11 = tmp0;
-                }
-                tmp1 = pMCUSrc[iCol+16] * pQuant[iCol+16]; // get 2nd row
+                tmp10 = tmp0 + tmp2;
+                tmp11 = tmp0 - tmp2;
+                tmp1 = pMCUSrc[iCol+16]; // get 2nd row
                 tmp3 = pMCUSrc[iCol+48]; // get 6th row
                 if (tmp3) // 6th row is most likely 0
                 {
-                    tmp3 = tmp3 * pQuant[iCol+48];
                     tmp13 = tmp1 + tmp3;
                     tmp12 = (((tmp1 - tmp3) * 362) >> 8) - tmp13;  // 362>>8 = 1.414213562
                 }
@@ -2654,31 +2595,14 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
                 tmp1 = tmp11 + tmp12;
                 tmp2 = tmp11 - tmp12;
                 // odd part
-                tmp5 = pMCUSrc[iCol+24] * pQuant[iCol+24]; // get 3rd row
+                tmp5 = pMCUSrc[iCol+24]; // get 3rd row
                 tmp6 = pMCUSrc[iCol+40]; // get 5th row
-                if (tmp6) // very likely that row 5 = 0
-                {
-                    tmp6 = tmp6 * pQuant[iCol+40];
-                    z13 = tmp6 + tmp5;
-                    z10 = tmp6 - tmp5;
-                }
-                else
-                {
-                    z13 = tmp5;
-                    z10 = -tmp5;
-                }
-                tmp4 = pMCUSrc[iCol+8] * pQuant[iCol+8]; // get 1st row
+                z13 = tmp6 + tmp5;
+                z10 = tmp6 - tmp5;
+                tmp4 = pMCUSrc[iCol+8]; // get 1st row
                 tmp7 = pMCUSrc[iCol+56]; // get 7th row
-                if (tmp7) // very likely that row 7 = 0
-                {
-                    tmp7 = tmp7 * pQuant[iCol+56];
-                    z11 = tmp4 + tmp7;
-                    z12 = tmp4 - tmp7;
-                }
-                else
-                {
-                    z11 = z12 = tmp4;
-                }
+                z11 = tmp4 + tmp7;
+                z12 = tmp4 - tmp7;
                 tmp7 = z11 + z13;
                 tmp11 = (((z11 - z13) * 362) >> 8);  // 362>>8 = 1.414213562
                 z5 = (((z10 + z12) * 473) >> 8);  // 473>>8 = 1.8477
@@ -2713,6 +2637,26 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
                 tmp0 = tmp1 = tmp2 = tmp3 = pMCUSrc[iRow+0];
                 // odd part
                 tmp7 = pMCUSrc[iRow+1];
+                if (tmp7 > -19 && tmp7 < 19) { // all 8 pixels are the same value (16 / 0.8477)
+#if (REGISTER_WIDTH == 64)
+                    uint64_t u64;
+                    u64 = ucRangeTable[((tmp0>>5) & 0x3ff)];
+                    u64 |= (u64 << 8); // repeat for all 8 slots
+                    u64 |= (u64 << 16);
+                    u64 |= (u64 << 32);
+                    *(uint64_t *)pOutput = u64;
+#else
+                    uint32_t u32;
+                    u32 = ucRangeTable[((tmp0>>5) & 0x3ff)];
+                    u32 |= (u32 << 8); // repeat for all 4 slots
+                    u32 |= (u32 << 16);
+                    *(uint32_t *)pOutput = u32;
+                    *(uint32_t *)&pOutput[4] = u32;
+#endif
+                    pOutput += 8;
+                    continue;
+                }
+                // there is a small variation between the pixels
                 tmp6 = (tmp7 * 217)>>8; // * 0.8477
                 tmp5 = (tmp7 * 145)>>8; // * 0.5663
                 tmp4 = -((tmp7 * 51)>>8);  // * -0.199
@@ -2764,7 +2708,7 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
             tmp4 = tmp10 + tmp5;
         }
         // final output stage - scale down and range limit
-#ifdef HAS_SIMD
+#ifdef CM4_SIMD
         {
             uint32_t ul, ulOut;
             const uint32_t ulAdj = 0x800080;
@@ -2805,14 +2749,16 @@ int16x8_t mmxZ5, mmxZ10, mmxZ11, mmxZ12, mmxZ13;
             vst1_u8(pOutput, LR_out_8x8);
         }
 #else
-        pOutput[0] = ucRangeTable[(((tmp0 + tmp7)>>5) & 0x3ff)];
-        pOutput[1] = ucRangeTable[(((tmp1 + tmp6)>>5) & 0x3ff)];
-        pOutput[2] = ucRangeTable[(((tmp2 + tmp5)>>5) & 0x3ff)];
-        pOutput[3] = ucRangeTable[(((tmp3 - tmp4)>>5) & 0x3ff)];
-        pOutput[4] = ucRangeTable[(((tmp3 + tmp4)>>5) & 0x3ff)];
-        pOutput[5] = ucRangeTable[(((tmp2 - tmp5)>>5) & 0x3ff)];
-        pOutput[6] = ucRangeTable[(((tmp1 - tmp6)>>5) & 0x3ff)];
-        pOutput[7] = ucRangeTable[(((tmp0 - tmp7)>>5) & 0x3ff)];
+        uint32_t u32Temp = ucRangeTable[(((tmp0 + tmp7)>>5) & 0x3ff)];
+        u32Temp |= (ucRangeTable[(((tmp1 + tmp6)>>5) & 0x3ff)] << 8);
+        u32Temp |= (ucRangeTable[(((tmp2 + tmp5)>>5) & 0x3ff)] << 16);
+        u32Temp |= (ucRangeTable[(((tmp3 - tmp4)>>5) & 0x3ff)] << 24);
+        *(uint32_t *)pOutput = u32Temp;
+        u32Temp = ucRangeTable[(((tmp3 + tmp4)>>5) & 0x3ff)];
+        u32Temp |= (ucRangeTable[(((tmp2 - tmp5)>>5) & 0x3ff)] << 8);
+        u32Temp |= (ucRangeTable[(((tmp1 - tmp6)>>5) & 0x3ff)] << 16);
+        u32Temp |= (ucRangeTable[(((tmp0 - tmp7)>>5) & 0x3ff)] << 24);
+        *(uint32_t *)&pOutput[4] = u32Temp;
 #endif // !HAS_NEON
 #endif
         pOutput += 8;
@@ -3134,7 +3080,7 @@ static void JPEGPixelLE(uint16_t *pDest, int iY, int iCb, int iCr)
 // Cortex-M4/M7 has some SIMD instructions which can shave a few cycles
 // off of this function (e.g. Teensy, Arduino Nano 33 BLE, Portenta, etc)
 //
-#ifdef HAS_SIMD
+#ifdef CM4_SIMD
     uint32_t ulPixel;
     uint32_t ulCbCr;
     uint32_t ulTmp = 0xfa7f /*-1409*/ | 0xf4930000 /*(-2925 << 16)*/; // for green calc
@@ -3205,6 +3151,33 @@ static void JPEGPixelRGB(uint32_t *pDest, int iY, int iCb, int iCr)
     pDest[0] = u32Pixel;
 } /* JPEGPixelRGB() */
 
+static void JPEGPixel2x2LE(uint16_t *pDest, int iPitch, int iY1, int iY2, int iY3, int iY4, int iCb, int iCr)
+{
+    uint32_t ulPixel1, ulPixel2;
+
+    int iCBB, iCBRG, iCRR;
+    iCBB = 7258  * (iCb-0x80);
+    iCBRG = (-1409 * (iCb-0x80)) - (2925 * (iCr-0x80));
+    iCRR = 5742  * (iCr-0x80);
+    ulPixel1 = usRangeTableB[((iCBB + iY1) >> 12) & 0x3ff]; // blue pixel
+    ulPixel1 |= usRangeTableG[((iCBRG + iY1) >> 12) & 0x3ff]; // green pixel
+    ulPixel1 |= usRangeTableR[((iCRR + iY1) >> 12) & 0x3ff]; // red pixel
+    
+    ulPixel2 = usRangeTableB[((iCBB + iY2) >> 12) & 0x3ff]; // blue pixel
+    ulPixel2 |= usRangeTableG[((iCBRG + iY2) >> 12) & 0x3ff]; // green pixel
+    ulPixel2 |= usRangeTableR[((iCRR + iY2) >> 12) & 0x3ff]; // red pixel
+    *(uint32_t *)&pDest[0] = (ulPixel1 | (ulPixel2<<16)); // Top pair
+    
+    ulPixel1 = usRangeTableB[((iCBB + iY3) >> 12) & 0x3ff]; // blue pixel
+    ulPixel1 |= usRangeTableG[((iCBRG + iY3) >> 12) & 0x3ff]; // green pixel
+    ulPixel1 |= usRangeTableR[((iCRR + iY3) >> 12) & 0x3ff]; // red pixel
+    
+    ulPixel2 = usRangeTableB[((iCBB + iY4) >> 12) & 0x3ff]; // blue pixel
+    ulPixel2 |= usRangeTableG[((iCBRG + iY4) >> 12) & 0x3ff]; // green pixel
+    ulPixel2 |= usRangeTableR[((iCRR + iY4) >> 12) & 0x3ff]; // red pixel
+    *(uint32_t *)&pDest[iPitch] = (ulPixel1 | (ulPixel2<<16)); // Bottom pair
+} /* JPEGPixel2x2LE() */
+
 static void JPEGPixel2LE(uint16_t *pDest, int iY1, int iY2, int iCb, int iCr)
 {
     uint32_t ulPixel1, ulPixel2;
@@ -3212,7 +3185,7 @@ static void JPEGPixel2LE(uint16_t *pDest, int iY1, int iY2, int iCb, int iCr)
 // Cortex-M4/M7 has some SIMD instructions which can shave a few cycles
 // off of this function (e.g. Teensy, Arduino Nano 33 BLE, Portenta, etc)
 //    
-#ifdef HAS_SIMD
+#ifdef CM4_SIMD
     uint32_t ulCbCr;
     uint32_t ulTmp2 ,ulTmp = 0xfa7f /*-1409*/ | 0xf4930000 /*(-2925 << 16)*/; // for green calc           
     iCb -= 0x80; iCr -= 0x80;
@@ -3583,6 +3556,88 @@ static void JPEGPutMCU11(JPEGIMAGE *pJPEG, int x, int iPitch)
     } // for row
 } /* JPEGPutMCU11() */
 
+//
+// Faster versions of JPEGPutMCU22 for the full size, no clipping case
+//
+void PutMCU22_RGB565_LE(JPEGIMAGE *pJPEG, int x, int iPitch)
+{
+    uint32_t Cr,Cb;
+    signed int Y1, Y2, Y3, Y4;
+    int iRow, iCol;
+    unsigned char *pY, *pCr, *pCb;
+    uint16_t *pOutput;
+    
+    pOutput = &pJPEG->usPixels[x];
+    pY  = (unsigned char *)&pJPEG->sMCUs[0*DCTSIZE];
+    pCb = (unsigned char *)&pJPEG->sMCUs[4*DCTSIZE];
+    pCr = (unsigned char *)&pJPEG->sMCUs[5*DCTSIZE];
+    for (iRow=0; iRow<4; iRow++) {
+        for (iCol=0; iCol<4; iCol++) {
+            // for top left block
+            Y1 = pY[iCol*2];
+            Y2 = pY[iCol*2+1];
+            Y3 = pY[iCol*2+8];
+            Y4 = pY[iCol*2+9];
+            Y1 <<= 12;  // scale to level of conversion table
+            Y2 <<= 12;
+            Y3 <<= 12;
+            Y4 <<= 12;
+            Cb = pCb[iCol];
+            Cr = pCr[iCol];
+            JPEGPixel2x2LE(pOutput+(iCol<<1), iPitch, Y1, Y2, Y3, Y4, Cb, Cr);
+            // for top right block
+            Y1 = pY[iCol*2+DCTSIZE*2];
+            Y2 = pY[iCol*2+1+DCTSIZE*2];
+            Y3 = pY[iCol*2+8+DCTSIZE*2];
+            Y4 = pY[iCol*2+9+DCTSIZE*2];
+            Y1 <<= 12;  // scale to level of conversion table
+            Y2 <<= 12;
+            Y3 <<= 12;
+            Y4 <<= 12;
+            Cb = pCb[iCol+4];
+            Cr = pCr[iCol+4];
+            JPEGPixel2x2LE(pOutput+8+(iCol<<1), iPitch, Y1, Y2, Y3, Y4, Cb, Cr);
+            // for bottom left block
+            Y1 = pY[iCol*2+DCTSIZE*4];
+            Y2 = pY[iCol*2+1+DCTSIZE*4];
+            Y3 = pY[iCol*2+8+DCTSIZE*4];
+            Y4 = pY[iCol*2+9+DCTSIZE*4];
+            Y1 <<= 12;  // scale to level of conversion table
+            Y2 <<= 12;
+            Y3 <<= 12;
+            Y4 <<= 12;
+            Cb = pCb[iCol+32];
+            Cr = pCr[iCol+32];
+            JPEGPixel2x2LE(pOutput+iPitch*8+(iCol<<1), iPitch, Y1, Y2, Y3, Y4, Cb, Cr);
+            // for bottom right block
+            Y1 = pY[iCol*2+DCTSIZE*6];
+            Y2 = pY[iCol*2+1+DCTSIZE*6];
+            Y3 = pY[iCol*2+8+DCTSIZE*6];
+            Y4 = pY[iCol*2+9+DCTSIZE*6];
+            Y1 <<= 12;  // scale to level of conversion table
+            Y2 <<= 12;
+            Y3 <<= 12;
+            Y4 <<= 12;
+            Cb = pCb[iCol+36];
+            Cr = pCr[iCol+36];
+            JPEGPixel2x2LE(pOutput+iPitch*8+8+(iCol<<1), iPitch, Y1, Y2, Y3, Y4, Cb, Cr);
+        } // for each pair of columns
+        pY += 16; // skip to next line of source pixels
+        pCb += 8;
+        pCr += 8;
+        pOutput += iPitch*2;
+    } // for each pair of rows
+} /* PutMCU22_RGB565_LE() */
+
+void PutMCU22_RGB565_BE(JPEGIMAGE *pJPEG, int x, int iPitch)
+{
+    
+} /* PutMCU22_RGB565_BE() */
+void PutMCU22_RGB8888(JPEGIMAGE *pJPEG, int x, int iPitch)
+{
+    
+} /* PutMCU22_RGB8888() */
+
 static void JPEGPutMCU22(JPEGIMAGE *pJPEG, int x, int iPitch)
 {
     uint32_t Cr,Cb;
@@ -3590,7 +3645,19 @@ static void JPEGPutMCU22(JPEGIMAGE *pJPEG, int x, int iPitch)
     int iRow, iCol, iXCount1, iXCount2, iYCount;
     unsigned char *pY, *pCr, *pCb;
     int bUseOdd1, bUseOdd2; // special case where 24bpp odd sized image can clobber first column
-    uint16_t *pOutput = &pJPEG->usPixels[x];
+    uint16_t *pOutput;
+    
+    if (pJPEG->iOptions == 0 && x < pJPEG->iWidth-15) { // full size, no clipping, use faster path
+        if (pJPEG->ucPixelType == RGB565_LITTLE_ENDIAN) {
+            PutMCU22_RGB565_LE(pJPEG, x, iPitch);
+        } else if (pJPEG->ucPixelType == RGB565_BIG_ENDIAN) {
+            PutMCU22_RGB565_BE(pJPEG, x, iPitch);
+        } else {
+            PutMCU22_RGB8888(pJPEG, x, iPitch);
+        }
+        return;
+    }
+    pOutput = &pJPEG->usPixels[x];
     if (pJPEG->ucPixelType == RGB8888) {
         pOutput += x; // 4 bytes per pixel, not 2
     }
@@ -5035,7 +5102,8 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
     unsigned char cDCTable0, cACTable0, cDCTable1, cACTable1, cDCTable2, cACTable2;
     JPEGDRAW jd;
     int iMaxFill = 16, iScaleShift = 0;
-
+    JPEG_PUT_MCU *pfnPutMCU = NULL;
+    
     // Requested the Exif thumbnail
     if (pJPEG->ucMode == 0xc2) { // progressive mode - we only decode the first scan (DC values)
         pJPEG->iOptions |= JPEG_SCALE_EIGHTH; // return 1/8 sized image
@@ -5083,7 +5151,14 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
     
     switch (pJPEG->ucSubSample) // set up the parameters for the different subsampling options
     {
-        case 0x00: // fake value to handle grayscale
+        case 0x00: // 8-bit grayscale
+            cx = (pJPEG->iWidth + 7) >> 3;  // number of MCU blocks
+            cy = (pJPEG->iCropY + pJPEG->iCropCY + 7) >> 3;
+            iCr = MCU1;
+            iCb = MCU2;
+            mcuCX = mcuCY = 8;
+            pfnPutMCU = JPEGPutMCUGray;
+            break;
         case 0x01: // fake value to handle sRGB/CMYK
         case 0x11:
             cx = (pJPEG->iWidth + 7) >> 3;  // number of MCU blocks
@@ -5091,6 +5166,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
             iCr = MCU1;
             iCb = MCU2;
             mcuCX = mcuCY = 8;
+            pfnPutMCU = JPEGPutMCU11;
             break;
         case 0x12:
             cx = (pJPEG->iWidth + 7) >> 3;  // number of MCU blocks
@@ -5099,6 +5175,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
             iCb = MCU3;
             mcuCX = 8;
             mcuCY = 16;
+            pfnPutMCU = JPEGPutMCU12;
             break;
         case 0x21:
             cx = (pJPEG->iWidth + 15) >> 4;  // number of MCU blocks
@@ -5107,6 +5184,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
             iCb = MCU3;
             mcuCX = 16;
             mcuCY = 8;
+            pfnPutMCU = JPEGPutMCU21;
             break;
         case 0x22:
             cx = (pJPEG->iWidth + 15) >> 4;  // number of MCU blocks
@@ -5114,11 +5192,15 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
             iCr = MCU4;
             iCb = MCU5;
             mcuCX = mcuCY = 16;
+            pfnPutMCU = JPEGPutMCU22;
             break;
         default: // to suppress compiler warning
             cx = cy = 0;
             iCr = iCb = 0;
             break;
+    }
+    if (pJPEG->ucPixelType >= EIGHT_BIT_GRAYSCALE) {
+        pfnPutMCU = JPEGPutMCU8BitGray; // grayscale or color is being drawn as grayscale
     }
     // Scale down the MCUs by the requested amount
     mcuCX >>= iScaleShift;
@@ -5217,7 +5299,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
             if (pJPEG->ucMode == 0xc2) { // progressive
                 iErr = JPEGDecodeMCU_P(pJPEG, iLum0 | iSkipMask, &iDCPred0);
             } else {
-                iErr = JPEGDecodeMCU(pJPEG, iLum0 | iSkipMask, &iDCPred0);
+                iErr = JPEGDecodeMCU(pJPEG, iLum0 | iSkipMask, &iDCPred0, pJPEG->JPCI[0].quant_tbl_no);
             }
             if (pJPEG->u16MCUFlags == 0 || bThumbnail) // no AC components, save some time
             {
@@ -5230,7 +5312,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
             }
             else
             {
-                JPEGIDCT(pJPEG, iLum0, pJPEG->JPCI[0].quant_tbl_no); // first quantization table
+                JPEGIDCT(pJPEG, iLum0); // first quantization table
             }
             // do the second luminance component
             if (pJPEG->ucSubSample > 0x11) // subsampling
@@ -5238,7 +5320,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                 if (pJPEG->ucMode == 0xc2) { // progressive
                     iErr |= JPEGDecodeMCU_P(pJPEG, iLum1 | iSkipMask, &iDCPred0);
                 } else {
-                    iErr |= JPEGDecodeMCU(pJPEG, iLum1 | iSkipMask, &iDCPred0);
+                    iErr |= JPEGDecodeMCU(pJPEG, iLum1 | iSkipMask, &iDCPred0, pJPEG->JPCI[0].quant_tbl_no);
                 }
                 if (pJPEG->u16MCUFlags == 0 || bThumbnail) // no AC components, save some time
                 {
@@ -5251,14 +5333,14 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                 }
                 else
                 {
-                    JPEGIDCT(pJPEG, iLum1, pJPEG->JPCI[0].quant_tbl_no); // first quantization table
+                    JPEGIDCT(pJPEG, iLum1); // first quantization table
                 }
                 if (pJPEG->ucSubSample == 0x22)
                 {
                     if (pJPEG->ucMode == 0xc2) { // progressive
                         iErr |= JPEGDecodeMCU_P(pJPEG, iLum2 | iSkipMask, &iDCPred0);
                     } else {
-                        iErr |= JPEGDecodeMCU(pJPEG, iLum2 | iSkipMask, &iDCPred0);
+                        iErr |= JPEGDecodeMCU(pJPEG, iLum2 | iSkipMask, &iDCPred0, pJPEG->JPCI[0].quant_tbl_no);
                     }
                     if (pJPEG->u16MCUFlags == 0 || bThumbnail) // no AC components, save some time
                     {
@@ -5271,12 +5353,12 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                     }
                     else
                     {
-                        JPEGIDCT(pJPEG, iLum2, pJPEG->JPCI[0].quant_tbl_no); // first quantization table
+                        JPEGIDCT(pJPEG, iLum2); // first quantization table
                     }
                     if (pJPEG->ucMode == 0xc2) { // progressive
                         iErr |= JPEGDecodeMCU_P(pJPEG, iLum3 | iSkipMask, &iDCPred0);
                     } else {
-                        iErr |= JPEGDecodeMCU(pJPEG, iLum3 | iSkipMask, &iDCPred0);
+                        iErr |= JPEGDecodeMCU(pJPEG, iLum3 | iSkipMask, &iDCPred0, pJPEG->JPCI[0].quant_tbl_no);
                     }
                     if (pJPEG->u16MCUFlags == 0 || bThumbnail) // no AC components, save some time
                     {
@@ -5289,7 +5371,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                     }
                     else
                     {
-                        JPEGIDCT(pJPEG, iLum3, pJPEG->JPCI[0].quant_tbl_no); // first quantization table
+                        JPEGIDCT(pJPEG, iLum3); // first quantization table
                     }
                 } // if 2:2 subsampling
             } // if subsampling used
@@ -5304,14 +5386,14 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                         iErr |= JPEGDecodeMCU_P(pJPEG, MCU_SKIP, &iDCPred1);
                         iErr |= JPEGDecodeMCU_P(pJPEG, MCU_SKIP, &iDCPred2);
                     } else {
-                        iErr |= JPEGDecodeMCU(pJPEG, MCU_SKIP, &iDCPred1); // decode Cr block
-                        iErr |= JPEGDecodeMCU(pJPEG, MCU_SKIP, &iDCPred2); // decode Cb block
+                        iErr |= JPEGDecodeMCU(pJPEG, MCU_SKIP, &iDCPred1, pJPEG->JPCI[1].quant_tbl_no); // decode Cr block
+                        iErr |= JPEGDecodeMCU(pJPEG, MCU_SKIP, &iDCPred2, pJPEG->JPCI[2].quant_tbl_no); // decode Cb block
                     }
                 } else {
                     if (pJPEG->ucMode == 0xc2) { // progressive
                         iErr |= JPEGDecodeMCU_P(pJPEG, iCr | iSkipMask, &iDCPred1);
                     } else {
-                        iErr |= JPEGDecodeMCU(pJPEG, iCr | iSkipMask, &iDCPred1);
+                        iErr |= JPEGDecodeMCU(pJPEG, iCr | iSkipMask, &iDCPred1, pJPEG->JPCI[1].quant_tbl_no);
                     }
                     if (pJPEG->u16MCUFlags == 0 || bThumbnail) // no AC components, save some time
                     {
@@ -5324,7 +5406,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                     }
                     else
                     {
-                        JPEGIDCT(pJPEG, iCr, pJPEG->JPCI[1].quant_tbl_no); // second quantization table
+                        JPEGIDCT(pJPEG, iCr); // second quantization table
                     }
                     // second chroma
                     pJPEG->ucACTable = cACTable2;
@@ -5332,7 +5414,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                     if (pJPEG->ucMode == 0xc2) { // progressive
                         iErr |= JPEGDecodeMCU_P(pJPEG, iCb | iSkipMask, &iDCPred2);
                     } else {
-                        iErr |= JPEGDecodeMCU(pJPEG, iCb | iSkipMask, &iDCPred2);
+                        iErr |= JPEGDecodeMCU(pJPEG, iCb | iSkipMask, &iDCPred2, pJPEG->JPCI[2].quant_tbl_no);
                     }
                     if (pJPEG->u16MCUFlags == 0 || bThumbnail) // no AC components, save some time
                     {
@@ -5345,32 +5427,12 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
                     }
                     else
                     {
-                        JPEGIDCT(pJPEG, iCb, pJPEG->JPCI[2].quant_tbl_no);
+                        JPEGIDCT(pJPEG, iCb);
                     }
                 }
             } // if color components present
             if (!iSkipMask) { // this MCU is not skipped
-                if (pJPEG->ucPixelType >= EIGHT_BIT_GRAYSCALE) {
-                    JPEGPutMCU8BitGray(pJPEG, xoff, iPitch); // grayscale or color is being drawn as grayscale
-                } else {
-                    switch (pJPEG->ucSubSample) {
-                        case 0x00: // grayscale
-                            JPEGPutMCUGray(pJPEG, xoff, iPitch);
-                            break;
-                        case 0x11:
-                            JPEGPutMCU11(pJPEG, xoff, iPitch);
-                            break;
-                        case 0x12:
-                            JPEGPutMCU12(pJPEG, xoff, iPitch);
-                            break;
-                        case 0x21:
-                            JPEGPutMCU21(pJPEG, xoff, iPitch);
-                            break;
-                        case 0x22:
-                            JPEGPutMCU22(pJPEG, xoff, iPitch);
-                            break;
-                    } // switch on color option
-                } // normal MCU drawing
+                (*pfnPutMCU)(pJPEG, xoff, iPitch);
                 xoff += mcuCX;
             } // if not skipped
             if (pJPEG->pFramebuffer == NULL && (xoff == iPitch || x == cx-1) && !iSkipMask) // time to draw
