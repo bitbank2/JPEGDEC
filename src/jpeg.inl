@@ -855,28 +855,29 @@ static int JPEGGetHuffTables(uint8_t *pBuf, int iLen, JPEGIMAGE *pJPEG)
         ucTable = pBuf[iOffset++]; // get table index
         if (ucTable & 0x10) // convert AC offset of 0x10 into offset of 4
             ucTable ^= 0x14;
-        pJPEG->ucHuffTableUsed |= (1 << ucTable); // mark this table as being defined
-        if (ucTable <= 7) // tables are 0-3, AC+DC
+        if (ucTable > 7) // invalid table index (tables are 0-3, AC+DC)
         {
-            iTableOffset = ucTable * HUFF_TABLEN;
-            j = 0; // total bits
-            for (i=0; i<16; i++)
-            {
-                j += pBuf[iOffset];
-                pHuffVals[iTableOffset+i] = pBuf[iOffset++];
-            }
-            iLen -= 17; // subtract length of bit lengths
-            if (j == 0 || j > 256 || j > iLen) // bogus bit lengths
-            {
-                return -1;
-            }
-            iTableOffset += 16;
-            for (i=0; i<j; i++)
-            {  // copy huffman table
-                pHuffVals[iTableOffset+i] = pBuf[iOffset++];
-            }
-            iLen -= j;
+            return -1;
         }
+        pJPEG->ucHuffTableUsed |= (1 << ucTable); // mark this table as being defined
+        iTableOffset = ucTable * HUFF_TABLEN;
+        j = 0; // total bits
+        for (i=0; i<16; i++)
+        {
+            j += pBuf[iOffset];
+            pHuffVals[iTableOffset+i] = pBuf[iOffset++];
+        }
+        iLen -= 17; // subtract length of bit lengths
+        if (j == 0 || j > 256 || j > iLen) // bogus bit lengths
+        {
+            return -1;
+        }
+        iTableOffset += 16;
+        for (i=0; i<j; i++)
+        {  // copy huffman table
+            pHuffVals[iTableOffset+i] = pBuf[iOffset++];
+        }
+        iLen -= j;
     }
     return 0;
 } /* JPEGGetHuffTables() */
